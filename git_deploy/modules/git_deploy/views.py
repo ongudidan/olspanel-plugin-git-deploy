@@ -562,23 +562,92 @@ def deploy_worker(deployment_id, log_id, commit_info=None):
             else:
                 # Default: Auto-reload Node.js / PM2 applications if registered on this deployment path
                 try:
-                    from users.models import Apps
-                    node_app = Apps.objects.filter(domain_id=domain_id, path=deploy_path, type='node_js').first()
-                    if not node_app:
-                        node_app = Apps.objects.filter(path=deploy_path, type='node_js').first()
+                    app_name = None
+                    startup_file = None
+                    node_version = None
+                    port = None
+                    env_str = ""
+                    app_mode = "production"
+                    max_memory = "512M"
 
-                    if node_app:
-                        app_name = node_app.name or f"node-app-{node_app.id}"
+                    # 1. Check core Apps model
+                    try:
+                        from users.models import Apps
+                        node_app = Apps.objects.filter(domain_id=domain_id, path=deploy_path, type='node_js').first()
+                        if not node_app:
+                            node_app = Apps.objects.filter(path=deploy_path, type='node_js').first()
+                        if node_app:
+                            app_name = node_app.name or f"node-app-{node_app.id}"
+                            startup_file = node_app.startup_file
+                            node_version = node_app.version
+                            port = node_app.port
+                            env_str = node_app.env_variables or ""
+                            app_mode = getattr(node_app, 'app_mode', 'production')
+                            max_memory = getattr(node_app, 'max_memory', '512M')
+                    except Exception as app_lookup_err:
+                        log(f"Notice checking Apps model: {app_lookup_err}")
+
+                    # 2. Fallback to pm2_apps table if not found in core Apps
+                    if not app_name:
+                        try:
+                            with connection.cursor() as cursor:
+                                cursor.execute("""
+                                    SELECT name, script_path, port, env_variables
+                                    FROM pm2_apps
+                                    WHERE domain_id = %s OR app_path = %s
+                                    ORDER BY id DESC LIMIT 1
+                                """, [domain_id, deploy_path])
+                                pm2_row = cursor.fetchone()
+                                if pm2_row:
+                                    app_name, startup_file, port, env_str = pm2_row
+                                    env_str = env_str or ""
+                        except Exception:
+                            pass
+
+                    # 3. Fallback to querying active PM2 processes for this user
+                    if not app_name:
+                        try:
+                            jlist_res = subprocess.run(['sudo', '-H', '-u', username, 'pm2', 'jlist'], capture_output=True, text=True)
+                            if jlist_res.returncode == 0:
+                                procs = json.loads(jlist_res.stdout)
+                                for p in procs:
+                                    p_env = p.get('pm2_env', {})
+                                    if p_env.get('pm_cwd') == deploy_path or p_env.get('PWD') == deploy_path:
+                                        app_name = p.get('name')
+                                        startup_file = p_env.get('pm_exec_path')
+                                        break
+                        except Exception:
+                            pass
+
+                    if app_name:
                         log(f"Detected Node.js application '{app_name}' registered at this deploy path.")
 
+                        package_json_path = os.path.join(deploy_path, 'package.json')
+                        has_package_json = os.path.exists(package_json_path)
+
                         # Run npm install if package.json exists
-                        if os.path.exists(os.path.join(deploy_path, 'package.json')):
+                        if has_package_json:
                             log("Running: npm install (--omit=dev)...")
                             code = run_cmd_as_user_stream(username, ['npm', 'install', '--omit=dev'], deploy_path, lambda msg: log(msg, with_timestamp=False), env_vars)
                             if code == 0:
                                 log("SUCCESS: Dependencies installed.")
                             else:
                                 log(f"WARNING: npm install finished with code {code}.")
+
+                            # Auto-run npm run build if a build script is defined in package.json
+                            try:
+                                with open(package_json_path, 'r', encoding='utf-8') as pf:
+                                    pkg_meta = json.load(pf)
+                                    scripts = pkg_meta.get('scripts', {})
+                                    if 'build' in scripts:
+                                        log("Detected 'build' script in package.json. Running: npm run build...")
+                                        build_code = run_cmd_as_user_stream(username, ['npm', 'run', 'build'], deploy_path, lambda msg: log(msg, with_timestamp=False), env_vars)
+                                        if build_code == 0:
+                                            log("SUCCESS: Build completed successfully.")
+                                        else:
+                                            log(f"WARNING: npm run build finished with code {build_code}.")
+                            except Exception as b_err:
+                                log(f"Notice inspecting build scripts: {b_err}")
 
                         # Trigger PM2 zero-downtime reload
                         from users.function import restart_node_app_under_pm2
@@ -587,17 +656,44 @@ def deploy_worker(deployment_id, log_id, commit_info=None):
                             username=username,
                             app_name=app_name,
                             app_path=deploy_path,
-                            startup_file=node_app.startup_file,
-                            node_version=node_app.version,
-                            port=node_app.port,
-                            env_str=node_app.env_variables,
-                            app_mode=node_app.app_mode,
-                            max_memory=node_app.max_memory
+                            startup_file=startup_file,
+                            node_version=node_version,
+                            port=port,
+                            env_str=env_str,
+                            app_mode=app_mode,
+                            max_memory=max_memory
                         )
                         if restart_res.get('status') == 'success':
-                            log(f"SUCCESS: Node.js application '{app_name}' reloaded successfully via PM2.")
+                            log(f"PM2 reload signal processed for '{app_name}'.")
                         else:
-                            log(f"NOTICE: PM2 reload completed: {restart_res.get('message', 'done')}")
+                            log(f"NOTICE: PM2 restart response: {restart_res.get('message', 'done')}")
+
+                        # Post-deploy health verification: ensure process stayed online without crash loops
+                        time.sleep(3)
+                        try:
+                            chk_res = subprocess.run(['sudo', '-H', '-u', username, 'pm2', 'jlist'], capture_output=True, text=True)
+                            if chk_res.returncode == 0:
+                                procs = json.loads(chk_res.stdout)
+                                target_proc = next((p for p in procs if p.get('name') == app_name), None)
+                                if target_proc:
+                                    p_env = target_proc.get('pm2_env', {})
+                                    p_status = p_env.get('status')
+                                    unstable_restarts = p_env.get('unstable_restarts', 0)
+                                    log(f"Health verification for '{app_name}': status=[{p_status}], unstable_restarts=[{unstable_restarts}]")
+                                    if p_status in ('errored', 'stopped'):
+                                        status = 'failed'
+                                        log(f"ERROR: Application '{app_name}' crashed or entered [{p_status}] state immediately after reload!")
+                                        err_log = p_env.get('pm_err_log_path')
+                                        if err_log and os.path.exists(err_log):
+                                            log(f"--- Tail of PM2 error log ({err_log}) ---")
+                                            tail_cmd = subprocess.run(['tail', '-n', '25', err_log], capture_output=True, text=True)
+                                            for line in tail_cmd.stdout.splitlines():
+                                                log(f"  [PM2-ERR] {line}")
+                                            log("-----------------------------------------------")
+                                    else:
+                                        log(f"SUCCESS: Application '{app_name}' is online and healthy.")
+                        except Exception as chk_err:
+                            log(f"Notice during PM2 post-deploy health check: {chk_err}")
                 except Exception as node_err:
                     log(f"Node.js post-deploy hook notice: {str(node_err)}")
 
