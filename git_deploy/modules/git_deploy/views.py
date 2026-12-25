@@ -504,13 +504,15 @@ def deploy_worker(deployment_id, log_id, commit_info=None):
         git_dir = os.path.join(deploy_path, '.git')
         
         # Run repository setup or pull
+        fetch_refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
         if not os.path.exists(git_dir):
             log("Initializing new git repository in deployment path...")
             steps = [
                 (['git', 'init'], "Initializing local repository"),
                 (['git', 'remote', 'add', 'origin', repo_url], "Adding git origin remote"),
-                (['git', 'fetch', 'origin'], "Fetching repository objects"),
-                (['git', 'checkout', '-f', branch], f"Checking out target branch: {branch}"),
+                (['git', 'remote', 'set-branches', 'origin', branch], f"Restricting remote tracking to branch: {branch}"),
+                (['git', 'fetch', '--depth=1', '--no-tags', 'origin', fetch_refspec], f"Shallow fetching latest commit for branch: {branch}"),
+                (['git', 'checkout', '-f', '-B', branch, f"origin/{branch}"], f"Checking out target branch: {branch}"),
                 (['git', 'branch', '--set-upstream-to=origin/' + branch, branch], "Linking local branch to upstream")
             ]
             
@@ -526,7 +528,9 @@ def deploy_worker(deployment_id, log_id, commit_info=None):
         else:
             log("Existing git repository detected. Synchronizing...")
             steps = [
-                (['git', 'fetch', '--all'], "Fetching all remote updates"),
+                (['git', 'remote', 'set-branches', 'origin', branch], f"Restricting remote tracking to branch: {branch}"),
+                (['git', 'fetch', '--depth=1', '--no-tags', '--prune', 'origin', fetch_refspec], f"Shallow fetching latest updates for branch: {branch}"),
+                (['git', 'checkout', '-f', '-B', branch, f"origin/{branch}"], f"Checking out target branch: {branch}"),
                 (['git', 'reset', '--hard', f"origin/{branch}"], f"Hard resetting local branch to origin/{branch}")
             ]
             
@@ -539,11 +543,41 @@ def deploy_worker(deployment_id, log_id, commit_info=None):
                     break
                 else:
                     log(f"SUCCESS: {desc}")
+
+        # One-time shrink if an existing deployment still holds a large full-history packfile (>250 MB)
+        if status == 'success':
+            pack_dir = os.path.join(git_dir, 'objects', 'pack')
+            oversized_pack = False
+            if os.path.isdir(pack_dir):
+                try:
+                    for fname in os.listdir(pack_dir):
+                        if fname.endswith('.pack') and os.path.getsize(os.path.join(pack_dir, fname)) > 250 * 1024 * 1024:
+                            oversized_pack = True
+                            break
+                except OSError:
+                    pass
+
+            if oversized_pack:
+                log("Oversized git packfile (>250 MB) detected. Pruning old history to reclaim disk space...")
+                shrink_cmd = [
+                    'bash', '-c',
+                    'git tag -l | xargs -r git tag -d || true; '
+                    'git for-each-ref --format="%(refname)" refs/remotes/origin/ | '
+                    'grep -F -x -v "refs/remotes/origin/$1" | '
+                    'xargs -r -n1 git update-ref -d || true; '
+                    'git for-each-ref --format="%(refname)" refs/heads/ | '
+                    'grep -F -x -v "refs/heads/$1" | '
+                    'xargs -r -n1 git update-ref -d || true; '
+                    'git reflog expire --expire=now --all || true; '
+                    'git gc --prune=now || true',
+                    '--', branch
+                ]
+                run_cmd_as_user_stream(username, shrink_cmd, deploy_path, lambda msg: log(msg, with_timestamp=False), env_vars)
                     
         # Pull submodules if present
         if status == 'success' and os.path.exists(os.path.join(deploy_path, '.gitmodules')):
             log("Initializing and updating submodules...")
-            code = run_cmd_as_user_stream(username, ['git', 'submodule', 'update', '--init', '--recursive'], deploy_path, lambda msg: log(msg, with_timestamp=False), env_vars)
+            code = run_cmd_as_user_stream(username, ['git', 'submodule', 'update', '--init', '--recursive', '--depth', '1'], deploy_path, lambda msg: log(msg, with_timestamp=False), env_vars)
             if code != 0:
                 log(f"Submodule check returned warning (Exit code: {code})")
             else:
